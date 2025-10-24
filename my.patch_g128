@@ -1,0 +1,386 @@
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index d948b00c..5e721624 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -382,7 +382,8 @@ extern "C" {
+         GGML_TYPE_Q4_0    = 2,
+         GGML_TYPE_Q4_1    = 3,
+         // GGML_TYPE_Q4_2 = 4, support has been removed
+-        // GGML_TYPE_Q4_3 = 5, support has been removed
++	// GGML_TYPE_Q4_3 = 5, support has been removed
++	GGML_TYPE_IA_Q4_0_G128 = 4,   // Q4, group 128, scale only
+         GGML_TYPE_Q5_0    = 6,
+         GGML_TYPE_Q5_1    = 7,
+         GGML_TYPE_Q8_0    = 8,
+diff --git a/ggml/src/ggml-common.h b/ggml/src/ggml-common.h
+index 93ab7ea4..d90af283 100644
+--- a/ggml/src/ggml-common.h
++++ b/ggml/src/ggml-common.h
+@@ -99,6 +99,9 @@ typedef sycl::half2 ggml_half2;
+ #define QI4_1 (QK4_1 / (4 * QR4_1))
+ #define QR4_1 2
+ 
++#define QR4_0_128 2
++#define QI4_0_128 (QKIAQ4_0_128 / (4 * QR4_0_128))
++
+ #define QI_MXFP4 (QK_MXFP4 / (4 * QR_MXFP4))
+ #define QR_MXFP4 2
+ 
+@@ -174,6 +177,8 @@ typedef struct {
+ } block_q4_0;
+ static_assert(sizeof(block_q4_0) == sizeof(ggml_half) + QK4_0 / 2, "wrong q4_0 block size/padding");
+ 
++
++
+ #define QK4_1 32
+ typedef struct {
+     GGML_EXTENSION union {
+@@ -187,6 +192,18 @@ typedef struct {
+ } block_q4_1;
+ static_assert(sizeof(block_q4_1) == 2 * sizeof(ggml_half) + QK4_1 / 2, "wrong q4_1 block size/padding");
+ 
++
++
++// INFINIAI Quants
++#define QKIAQ4_0_128 128
++typedef struct {
++    ggml_half d;                  // delta
++    uint8_t qs[QKIAQ4_0_128 / 2]; // nibbles / quants
++} block_ia_q4_0_g128;
++static_assert(sizeof(block_ia_q4_0_g128) == sizeof(ggml_half) + QKIAQ4_0_128 / 2, "wrong iaq4_0_128 block size/padding");
++
++
++
+ #define QK_MXFP4 32
+ typedef struct {
+     uint8_t e; // E8M0
+diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
+index de5cbd75..2d0ca41a 100644
+--- a/ggml/src/ggml-quants.c
++++ b/ggml/src/ggml-quants.c
+@@ -70,6 +70,87 @@ void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_REST
+     }
+ }
+ 
++
++
++
++// reference implementation for deterministic creation of model files
++void quantize_row_q4_0_ref_128(const float * restrict x, block_q4_0 * restrict y, int64_t k) {
++    static const int qk = QK4_0;
++    assert(k % qk == 0);
++
++    const int nb = k / qk;
++    for (int i = 0; i < nb; i++) {
++        float amax = 0.0f; // absolute max
++	float max  = 0.0f;
++
++        for (int j = 0; j < qk; j++) {
++    	    const float v = x[i*qk + j];
++	    if (amax < fabsf(v)) {
++		    amax = fabsf(v);
++		    max  = v;
++	    }
++         }
++
++	 const float d  = max / -8;
++	 const float id = d ? 1.0f/d : 0.0f;
++	 y[i].d = GGML_FP32_TO_FP16(d);
++
++
++        for (int j = 0; j < 4; ++j) {
++            for (int k = 0; k < 16; ++k) {		
++                const float x0 = x[i * qk + j * 32 + k] * id;
++                const float x1 = x[i * qk + j * 32 + k + 16] * id;
++                const uint8_t xi0 = MIN(15, (int8_t)(x0 + 8.5f));
++                const uint8_t xi1 = MIN(15, (int8_t)(x1 + 8.5f));
++                y[i].qs[j * 16 + k] = xi0;
++                y[i].qs[j * 16 + k] |= xi1 << 4;
++            }		
++        }
++    }
++  }
++
++
++// INFINIAI
++void quantize_row_ia_q4_0_g128_ref(const float * restrict x, block_ia_q4_0_g128 * restrict y, int64_t k) {
++    static const int qk = QKIAQ4_0_128;
++    assert(k % qk == 0);
++    const int nb = k / qk;
++
++    for (int i = 0; i < nb; i++) {
++        float amax = 0.0f; // absolute max
++        float max  = 0.0f;	    
++
++        for (int j = 0; j < qk; j++) {
++       	    const float v = x[i*qk + j];
++	    if (amax < fabsf(v)) {
++	        amax = fabsf(v);
++	        max  = v;
++	    }
++        }
++
++        const float d  = max / -8;
++        const float id = d ? 1.0f/d : 0.0f;
++
++        y[i].d = GGML_FP32_TO_FP16(d);
++
++        for (int ii = 0; ii < qk; ii += QK4_0) {   // ii= 0,32,64,96
++	    for (int j = 0; j < QK4_0/2; ++j) {    //  j= 0..15
++
++                const float x0 = x[i*qk + ii + 0       + j]*id;
++	        const float x1 = x[i*qk + ii + QK4_0/2 + j]*id;
++	        const uint8_t xi0 = MIN(15, (int8_t)(x0 + 8.5f));
++	        const uint8_t xi1 = MIN(15, (int8_t)(x1 + 8.5f));
++
++                y[i].qs[ii/2 + j]  = xi0;
++		y[i].qs[ii/2 + j] |= xi1 << 4;
++
++            }
++   	}
++   }    
++}
++
++
++
+ void quantize_row_q4_1_ref(const float * GGML_RESTRICT x, block_q4_1 * GGML_RESTRICT y, int64_t k) {
+     const int qk = QK4_1;
+ 
+@@ -107,6 +188,10 @@ void quantize_row_q4_1_ref(const float * GGML_RESTRICT x, block_q4_1 * GGML_REST
+     }
+ }
+ 
++
++
++
++
+ void quantize_row_q5_0_ref(const float * GGML_RESTRICT x, block_q5_0 * GGML_RESTRICT y, int64_t k) {
+     static const int qk = QK5_0;
+ 
+@@ -1978,6 +2063,34 @@ size_t quantize_q4_1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
+     return nrow * row_size;
+ }
+ 
++
++//INFINIAI
++static void quantize_row_ia_q4_0_g128_impl(const float * restrict x, block_ia_q4_0_g128 * restrict y,
++		int64_t n_per_row, const float * quant_weights) {
++    assert(false);
++}
++
++size_t quantize_ia_q4_0_g128(const float * restrict src, void * restrict dst,
++		                             int64_t nrow, int64_t n_per_row,
++					                                  const float * quant_weights) {
++    if (!quant_weights) {
++	    quantize_row_ia_q4_0_g128_ref(src, (block_ia_q4_0_g128 *)dst, (int64_t)nrow*n_per_row);
++	    return nrow * ggml_row_size(GGML_TYPE_IA_Q4_0_G128, n_per_row);
++    }
++
++    size_t row_size = ggml_row_size(GGML_TYPE_IA_Q4_0_G128, n_per_row);
++    char * qrow = (char *)dst;
++    for (int64_t row = 0; row < nrow; ++row) {
++        quantize_row_ia_q4_0_g128_impl(src, (block_ia_q4_0_g128*)qrow, n_per_row, quant_weights);
++	src += n_per_row;
++	qrow += row_size;
++    }
++
++    return nrow * row_size;
++}
++
++
++
+ static void quantize_row_q5_0_impl(const float * GGML_RESTRICT x, block_q5_0 * GGML_RESTRICT y, int64_t n_per_row, const float * quant_weights) {
+     static_assert(QK5_0 == 32, "QK5_0 must be 32");
+ 
+@@ -5314,6 +5427,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
+         case GGML_TYPE_I64:
+             // nothing to validate
+             break;
++
++        case GGML_TYPE_IA_Q4_0_G128:
++            // nothing to validate
++            break;	    
+         default:
+             {
+                 fprintf(stderr, "%s: invalid type %d\n", __func__, type);
+diff --git a/ggml/src/ggml-quants.h b/ggml/src/ggml-quants.h
+index 3b688f31..15790994 100644
+--- a/ggml/src/ggml-quants.h
++++ b/ggml/src/ggml-quants.h
+@@ -21,6 +21,8 @@ GGML_API void quantize_row_q5_1_ref(const float * GGML_RESTRICT x, block_q5_1 *
+ GGML_API void quantize_row_q8_0_ref(const float * GGML_RESTRICT x, block_q8_0 * GGML_RESTRICT y, int64_t k);
+ GGML_API void quantize_row_q8_1_ref(const float * GGML_RESTRICT x, block_q8_1 * GGML_RESTRICT y, int64_t k);
+ 
++GGML_API void quantize_row_ia_q4_0_g128_ref(const float * GGML_RESTRICT x, block_ia_q4_0_g128 * GGML_RESTRICT y, int64_t k);
++
+ GGML_API void quantize_row_mxfp4_ref(const float * GGML_RESTRICT x, block_mxfp4 * GGML_RESTRICT y, int64_t k);
+ 
+ GGML_API void quantize_row_q2_K_ref(const float * GGML_RESTRICT x, block_q2_K * GGML_RESTRICT y, int64_t k);
+@@ -42,11 +44,16 @@ GGML_API void quantize_row_iq2_s_ref  (const float * GGML_RESTRICT x, block_iq2_
+ // Dequantization
+ GGML_API void dequantize_row_q4_0(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+ GGML_API void dequantize_row_q4_1(const block_q4_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
++GGML_API void dequantize_row_q4_3(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+ GGML_API void dequantize_row_q5_0(const block_q5_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+ GGML_API void dequantize_row_q5_1(const block_q5_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+ GGML_API void dequantize_row_q8_0(const block_q8_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+ //GGML_API void dequantize_row_q8_1(const block_q8_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+ 
++GGML_API void dequantize_row_ia_q4_0_g128(const block_ia_q4_0_g128 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
++
++GGML_API size_t quantize_ia_q4_0_g128(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * imatrix);
++
+ GGML_API void dequantize_row_mxfp4(const block_mxfp4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+ 
+ GGML_API void dequantize_row_q2_K(const block_q2_K * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 9be35c1b..4159df9f 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -650,12 +650,25 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
+         .type_size                = 0,
+         .is_quantized             = false,
+     },
++
+     [5] = { // GGML_TYPE_Q4_3
+         .type_name                = "DEPRECATED",
+-        .blck_size                = 0,
+-        .type_size                = 0,
+-        .is_quantized             = false,
++ 	.blck_size                = 0,
++  	.type_size                = 0,
++	.is_quantized             = false,
++    },	 
++  
++// INFINIAI
++    [GGML_TYPE_IA_Q4_0_G128] = {
++  	.type_name                = "ia_q4_0_g128",
++	.blck_size                = QKIAQ4_0_128,
++	.type_size                = sizeof(block_ia_q4_0_g128),
++	.is_quantized             = false,
++        //.to_float                 = (ggml_to_float_t) dequantize_row_ia_q4_0_g128,
++	.from_float_ref           = (ggml_from_float_t) quantize_row_ia_q4_0_g128_ref,
+     },
++
++    
+     [GGML_TYPE_Q5_0] = {
+         .type_name                = "q5_0",
+         .blck_size                = QK5_0,
+@@ -7296,6 +7309,7 @@ size_t ggml_quantize_chunk(
+     switch (type) {
+         case GGML_TYPE_Q4_0:    result = quantize_q4_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+         case GGML_TYPE_Q4_1:    result = quantize_q4_1(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
++	case GGML_TYPE_IA_Q4_0_G128:  result = quantize_ia_q4_0_g128(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;				
+         case GGML_TYPE_Q5_0:    result = quantize_q5_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+         case GGML_TYPE_Q5_1:    result = quantize_q5_1(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+         case GGML_TYPE_Q8_0:    result = quantize_q8_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+diff --git a/include/llama.h b/include/llama.h
+index a0a660bf..71dfc7f1 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -151,6 +151,7 @@ extern "C" {
+         LLAMA_FTYPE_MOSTLY_TQ1_0         = 36, // except 1d tensors
+         LLAMA_FTYPE_MOSTLY_TQ2_0         = 37, // except 1d tensors
+         LLAMA_FTYPE_MOSTLY_MXFP4_MOE     = 38, // except 1d tensors
++        LLAMA_FTYPE_MOSTLY_IA_Q4_0_G128 = 900,					  
+ 
+         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
+     };
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index 6dd40412..19007da0 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -372,6 +372,7 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs, ggml_type new_t
+         }
+         else if ((ftype == LLAMA_FTYPE_MOSTLY_Q4_0 || ftype == LLAMA_FTYPE_MOSTLY_Q5_0)
+                 && qs.has_imatrix && i_layer < n_layer/8) {
++
+             // Guard against craziness in the first few ffn_down layers that can happen even with imatrix for Q4_0/Q5_0.
+             // We only do it when an imatrix is provided because a) we want to make sure that one can always get the
+             // same quantization as before imatrix stuff, and b) Q4_1/Q5_1 do go crazy on ffn_down without an imatrix.
+@@ -544,6 +545,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+         case LLAMA_FTYPE_MOSTLY_BF16: default_type = GGML_TYPE_BF16; break;
+         case LLAMA_FTYPE_ALL_F32:     default_type = GGML_TYPE_F32;  break;
+ 
++        case LLAMA_FTYPE_MOSTLY_IA_Q4_0_G128: default_type = GGML_TYPE_IA_Q4_0_G128; break;
++
+         case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: default_type = GGML_TYPE_MXFP4; break;
+ 
+         // K-quants
+@@ -1083,6 +1086,7 @@ uint32_t llama_model_quantize(
+         const char * fname_out,
+         const llama_model_quantize_params * params) {
+     try {
++
+         llama_model_quantize_impl(fname_inp, fname_out, params);
+     } catch (const std::exception & err) {
+         LLAMA_LOG_ERROR("%s: failed to quantize: %s\n", __func__, err.what());
+diff --git a/tools/quantize/quantize.cpp b/tools/quantize/quantize.cpp
+index 470dc3d9..6f3b55ad 100644
+--- a/tools/quantize/quantize.cpp
++++ b/tools/quantize/quantize.cpp
+@@ -56,6 +56,7 @@ static const std::vector<quant_option> QUANT_OPTIONS = {
+     { "F16",      LLAMA_FTYPE_MOSTLY_F16,      "14.00G, +0.0020 ppl @ Mistral-7B",  },
+     { "BF16",     LLAMA_FTYPE_MOSTLY_BF16,     "14.00G, -0.0050 ppl @ Mistral-7B",  },
+     { "F32",      LLAMA_FTYPE_ALL_F32,         "26.00G              @ 7B",          },
++    { "IA_Q4_0", LLAMA_FTYPE_MOSTLY_IA_Q4_0_G128, "...", },
+     // Note: Ensure COPY comes after F32 to avoid ftype 0 from matching.
+     { "COPY",     LLAMA_FTYPE_ALL_F32,         "only copy tensors, no quantizing",  },
+ };
+@@ -109,6 +110,8 @@ static bool try_parse_ftype(const std::string & ftype_str_in, llama_ftype & ftyp
+             }
+         }
+     }
++
++
+     catch (...) {
+         // stoi failed
+     }
+@@ -527,6 +530,7 @@ int main(int argc, char ** argv) {
+     std::vector<std::string> imatrix_datasets;
+     std::unordered_map<std::string, std::vector<float>> imatrix_data;
+     int m_last_call = prepare_imatrix(imatrix_file, imatrix_datasets, included_weights, excluded_weights, imatrix_data);
++
+     if (!imatrix_data.empty()) {
+         params.imatrix = &imatrix_data;
+         {
+@@ -563,6 +567,8 @@ int main(int argc, char ** argv) {
+             kv_overrides.emplace_back(std::move(kvo));
+         }
+     }
++
++
+     if (!kv_overrides.empty()) {
+         kv_overrides.emplace_back();
+         kv_overrides.back().key[0] = 0;
+@@ -585,6 +591,7 @@ int main(int argc, char ** argv) {
+     std::string ftype_str;
+     std::string suffix = ".gguf";
+     if (try_parse_ftype(argv[arg_idx], params.ftype, ftype_str)) {
++	
+         std::string fpath;
+         const size_t pos = fname_inp.find_last_of("/\\");
+         if (pos != std::string::npos) {
+@@ -601,6 +608,7 @@ int main(int argc, char ** argv) {
+             params.only_copy = true;
+         }
+     } else {
++
+         fname_out = argv[arg_idx];
+         if (params.keep_split && fname_out.find(suffix) != std::string::npos) {
+             fname_out = fname_out.substr(0, fname_out.length() - suffix.length());
+@@ -655,6 +663,7 @@ int main(int argc, char ** argv) {
+ 
+     int64_t t_quantize_us = 0;
+ 
++
+     // load the model
+     {
+         const int64_t t_start_us = llama_time_us();
+@@ -678,5 +687,6 @@ int main(int argc, char ** argv) {
+ 
+     llama_backend_free();
+ 
++    
+     return 0;
+ }
